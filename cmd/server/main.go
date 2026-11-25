@@ -1,28 +1,29 @@
-
 package main
 
 import (
-    "context"
-    "crypto/rand"
-    "encoding/hex"
-    "encoding/json"
-    "errors"
-    "io"
-    "log"
-    "mime"
-    "net/http"
-    "net/url"
-    "os"
-    "os/signal"
-    "syscall"
-    "time"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
-    "url-shortener/internals/database"
-    "url-shortener/internals/repository"
+	"url-shortener/internals/cache"
+	"url-shortener/internals/database"
+	"url-shortener/internals/repository"
 )
 
 type App struct {
     urlRepo *repository.URLRepository
+    cache *cache.RedisCache
 }
 
 type ShortenRequest struct {
@@ -196,7 +197,6 @@ func (a *App) shortenHandler(
     writeJSON(w, http.StatusCreated, response)
 }
 
-
 func (a *App) redirectHandler(
     w http.ResponseWriter,
     r *http.Request,
@@ -208,6 +208,21 @@ func (a *App) redirectHandler(
         3*time.Second,
     )
     defer cancel()
+    cacheKey := "url:" + code
+    originalURL, err := a.cache.Get(ctx, cacheKey)
+    if err == nil {
+        log.Panicln("CACHE HIT:", code)
+        http.Redirect(
+            w,r,originalURL,http.StatusFound,
+        )
+        return
+    }
+    if errors.Is(err, cache.ErrCacheMiss){
+        log.Println("CACHE MISS:", code)
+    }else{
+        log.Printf("Redis error: %v", err)
+    }
+
 
     record, err := a.urlRepo.GetByShortCode(ctx, code)
 
@@ -233,16 +248,23 @@ func (a *App) redirectHandler(
         return
     }
 
+    originalURL = record.OriginalURL
+    cacheErr := a.cache.Set(ctx,cacheKey,originalURL,time.Hour,)
+    if cacheErr != nil {
+        log.Printf("Redis SET failed: %v", cacheErr)
+    }
+
+
     http.Redirect(
         w,
         r,
-        record.OriginalURL,
+        originalURL,
         http.StatusFound,
     )
 }
 
 func main() {
-    // 1. Establish database connection
+    //Establish database connection
     dbCtx, dbCancel := context.WithTimeout(
         context.Background(),
         5*time.Second,
@@ -258,15 +280,32 @@ func main() {
 
     log.Println("Connected to PostgreSQL")
 
-    // 2. Initialize repository
+    // Initialize repository
     urlRepo := repository.NewURLRepository(db)
 
-    // 3. Inject repository into application
+    // Initialize Redis cache
+
+    redisCtx, redisCancel := context.WithTimeout(
+        context.Background(),
+        5*time.Second,
+    )
+    redisCache, err := cache.NewRedisCache(redisCtx)
+    redisCancel()
+    if err != nil {
+        log.Fatal("Redis connection failed: ", err)
+    }
+    defer redisCache.Close()
+
+    log.Println("Connected to Redis")
+
+    // Inject repository into application
     app := &App{
         urlRepo: urlRepo,
+        cache: redisCache,
     }
 
-    // 4. Register HTTP routes
+
+    //Register HTTP routes
     mux := http.NewServeMux()
 
     mux.HandleFunc("GET /hello", app.healthHandler)
@@ -330,3 +369,4 @@ func main() {
 
     log.Println("Server stopped")
 }
+
