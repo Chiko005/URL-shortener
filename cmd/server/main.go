@@ -203,55 +203,67 @@ func (a *App) redirectHandler(
 ) {
     code := r.PathValue("code")
 
-    ctx, cancel := context.WithTimeout(
+    cacheKey := "url:" + code 
+    var originalURL string
+
+    if a.cache != nil {
+        cacheCtx, cacheCancel := context.WithTimeout(
+            r.Context(),
+            200*time.Millisecond,
+        )
+        cachedURL, err := a.cache.Get(cacheCtx, cacheKey)
+        cacheCancel()
+        if err == nil {
+            log.Println("CACHE HIT:",code)
+            http.Redirect(
+                w,r,cachedURL,http.StatusFound,
+            )
+            return 
+        }
+        if errors.Is(err, cache.ErrCacheMiss){
+            log.Println("CACHE MISS:", code)
+        }else{
+            log.Printf("Redis error: %v", err)
+        }
+    }
+    //Postgres fallback
+    dbCtx, dbCancel := context.WithTimeout(
         r.Context(),
         3*time.Second,
     )
-    defer cancel()
-    cacheKey := "url:" + code
-    originalURL, err := a.cache.Get(ctx, cacheKey)
-    if err == nil {
-        log.Panicln("CACHE HIT:", code)
-        http.Redirect(
-            w,r,originalURL,http.StatusFound,
-        )
-        return
-    }
-    if errors.Is(err, cache.ErrCacheMiss){
-        log.Println("CACHE MISS:", code)
-    }else{
-        log.Printf("Redis error: %v", err)
-    }
-
-
-    record, err := a.urlRepo.GetByShortCode(ctx, code)
-
+    defer dbCancel()
+    record, err := a.urlRepo.GetByShortCode(dbCtx, code)
     if err != nil {
-        log.Printf("Database error retrieving URL: %v", err)
-
+        log.Printf("Databse error retrieving URL: %v",  err)
         writeError(
-            w,
-            http.StatusInternalServerError,
-            "database_error",
-            "Could not retrieve URL",
+            w,http.StatusInternalServerError,"database_error","could not rertrieve URL",
         )
         return
     }
-
     if record == nil {
-        writeError(
-            w,
-            http.StatusNotFound,
-            "url_not_found",
-            "Short URL does not exist",
-        )
+        writeError(w,http.StatusNotFound,"url_not_found","Short URL does not exist",)
         return
     }
+    originalURL  = record.OriginalURL
+    // 3. Best-effort Redis population.
+    if a.cache != nil {
+        cacheCtx, cacheCancel := context.WithTimeout(
+            r.Context(),
+            200*time.Millisecond,
+        )
 
-    originalURL = record.OriginalURL
-    cacheErr := a.cache.Set(ctx,cacheKey,originalURL,time.Hour,)
-    if cacheErr != nil {
-        log.Printf("Redis SET failed: %v", cacheErr)
+        cacheErr := a.cache.Set(
+            cacheCtx,
+            cacheKey,
+            originalURL,
+            time.Hour,
+        )
+
+        cacheCancel()
+
+        if cacheErr != nil {
+            log.Printf("Redis SET failed: %v", cacheErr)
+        }
     }
 
 
@@ -285,18 +297,18 @@ func main() {
 
     // Initialize Redis cache
 
-    redisCtx, redisCancel := context.WithTimeout(
-        context.Background(),
-        5*time.Second,
-    )
-    redisCache, err := cache.NewRedisCache(redisCtx)
-    redisCancel()
-    if err != nil {
-        log.Fatal("Redis connection failed: ", err)
-    }
+    // redisCtx, redisCancel := context.WithTimeout(
+    //     context.Background(),
+    //     5*time.Second,
+    // )
+    redisCache := cache.NewRedisCache()
+    // redisCancel()
+    // if err != nil {
+    //     log.Fatal("Redis connection failed: ", err)
+    // }
     defer redisCache.Close()
 
-    log.Println("Connected to Redis")
+    log.Println("Redis Client initialized")
 
     // Inject repository into application
     app := &App{

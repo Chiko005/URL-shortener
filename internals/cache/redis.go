@@ -13,7 +13,7 @@ type RedisCache struct {
 	client *redis.Client
 }
 
-func NewRedisCache(ctx context.Context) (*RedisCache, error){
+func NewRedisCache() *RedisCache{
 	client := redis.NewClient(&redis.Options{
 		Addr: "localhost:6379",
 		Password: "",
@@ -21,12 +21,7 @@ func NewRedisCache(ctx context.Context) (*RedisCache, error){
 		PoolSize: 10,
 		MinIdleConns: 2,
 	})
-
-	if err := client.Ping(ctx).Err(); err != nil {
-		client.Close()
-		return nil, fmt.Errorf("Connecting to Redis: %w", err)
-	}
-	return &RedisCache{client: client}, nil
+	return &RedisCache{client: client}
 }
 
 func (c *RedisCache) Close() error {
