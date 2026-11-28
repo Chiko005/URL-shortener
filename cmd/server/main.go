@@ -37,6 +37,9 @@ type ErrorResponse struct {
     Error   string `json:"error"`
     Message string `json:"message"`
 }
+type UpdateURLRequest struct {
+    URL string `json:"url"`
+}
 
 func generateCode()(string, error){
 	bytes := make([]byte,4)
@@ -197,6 +200,160 @@ func (a *App) shortenHandler(
     writeJSON(w, http.StatusCreated, response)
 }
 
+func (a *App) updateHandler(w http.ResponseWriter, r *http.Request,){
+    code := r.PathValue("code")
+    var req UpdateURLRequest
+    decoder := json.NewDecoder(r.Body)
+    decoder.DisallowUnknownFields()
+    if err := decoder.Decode(&req); err != nil {
+        writeError(
+            w, http.StatusBadRequest, "invalid_json", "invalid JSON request",
+        )
+        return
+    }
+    parsedURL, err := url.ParseRequestURI(req.URL)
+    if err != nil ||
+        parsedURL.Scheme == "" ||
+        parsedURL.Host == "" ||
+        (parsedURL.Scheme != "http" &&
+            parsedURL.Scheme != "https") {
+
+        writeError(
+            w,
+            http.StatusBadRequest,
+            "invalid_url",
+            "Invalid URL",
+        )
+        return
+    }
+
+    ctx, cancel := context.WithTimeout(
+        r.Context(),
+        3*time.Second,
+    )
+    defer cancel()
+
+    updated, err := a.urlRepo.Update(
+        ctx,
+        code,
+        req.URL,
+    )
+
+    if err != nil {
+        log.Printf("Database update failed: %v", err)
+
+        writeError(
+            w,
+            http.StatusInternalServerError,
+            "database_error",
+            "Could not update URL",
+        )
+        return
+    }
+
+    if !updated {
+        writeError(
+            w,
+            http.StatusNotFound,
+            "url_not_found",
+            "Short URL does not exist",
+        )
+        return
+    }
+
+    // Invalidate Redis after successful DB update.
+    if a.cache != nil {
+        cacheCtx, cacheCancel := context.WithTimeout(
+            r.Context(),
+            200*time.Millisecond,
+        )
+
+        err := a.cache.Delete(
+            cacheCtx,
+            "url:"+code,
+        )
+
+        cacheCancel()
+
+        if err != nil {
+            log.Printf("Cache invalidation failed: %v", err)
+        }
+    }
+
+    writeJSON(
+        w,
+        http.StatusOK,
+        map[string]string{
+            "message": "URL updated successfully",
+        },
+    )
+}
+
+
+func (a *App) deleteHandler(
+    w http.ResponseWriter,
+    r *http.Request,
+) {
+    code := r.PathValue("code")
+
+    ctx, cancel := context.WithTimeout(
+        r.Context(),
+        3*time.Second,
+    )
+    defer cancel()
+
+    deleted, err := a.urlRepo.Delete(ctx, code)
+
+    if err != nil {
+        log.Printf("Database delete failed: %v", err)
+
+        writeError(
+            w,
+            http.StatusInternalServerError,
+            "database_error",
+            "Could not delete URL",
+        )
+        return
+    }
+
+    if !deleted {
+        writeError(
+            w,
+            http.StatusNotFound,
+            "url_not_found",
+            "Short URL does not exist",
+        )
+        return
+    }
+
+    // Invalidate Redis.
+    if a.cache != nil {
+        cacheCtx, cacheCancel := context.WithTimeout(
+            r.Context(),
+            200*time.Millisecond,
+        )
+
+        err := a.cache.Delete(
+            cacheCtx,
+            "url:"+code,
+        )
+
+        cacheCancel()
+
+        if err != nil {
+            log.Printf("Cache invalidation failed: %v", err)
+        }
+    }
+
+    writeJSON(
+        w,
+        http.StatusOK,
+        map[string]string{
+            "message": "URL deleted successfully",
+        },
+    )
+}
+
 func (a *App) redirectHandler(
     w http.ResponseWriter,
     r *http.Request,
@@ -323,6 +480,8 @@ func main() {
     mux.HandleFunc("GET /hello", app.healthHandler)
     mux.HandleFunc("POST /api/shorten", app.shortenHandler)
     mux.HandleFunc("GET /{code}", app.redirectHandler)
+    mux.HandleFunc("PUT /api/urls/{code}", app.updateHandler)
+    mux.HandleFunc("DELETE /api/urls/{code}", app.deleteHandler)
 
     // 5. Configure HTTP server
     server := &http.Server{
