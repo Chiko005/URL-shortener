@@ -7,8 +7,10 @@ import (
 	"errors"
 	"github.com/redis/go-redis/v9"
 )
-var ErrCacheMiss = errors.New("Cahce miss")
+var ErrCacheMiss = errors.New("Cache miss")
+var ErrNegativeCacheHit = errors.New("Negative cache hit")
 
+const NegativeCacheValue = "__NOT_FOUND__"
 type RedisCache struct {
 	client *redis.Client
 }
@@ -34,6 +36,9 @@ func (c *RedisCache) Set(
 ) error{
 	return c.client.Set(ctx,key,value,expiration).Err()
 }
+
+
+
 func (c *RedisCache) Get (ctx context.Context, key string,) (string, error){
 	value, err :=  c.client.Get(ctx,key).Result()
 	if errors.Is(err, redis.Nil) {
@@ -41,6 +46,9 @@ func (c *RedisCache) Get (ctx context.Context, key string,) (string, error){
 	}
 	if err != nil {
 		return "", fmt.Errorf("Redis GET: %w", err)
+	}
+	if value == NegativeCacheValue {
+		return "", ErrNegativeCacheHit
 	}
 	return value, nil
 }

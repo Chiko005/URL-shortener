@@ -193,6 +193,22 @@ func (a *App) shortenHandler(
         )
         return
     }
+    //Cache invalidation after successful creation
+    if a.cache != nil {
+    cacheCtx, cacheCancel := context.WithTimeout(
+        r.Context(),
+        200*time.Millisecond,
+    )
+
+    err := a.cache.Delete(
+        cacheCtx,
+        "url:"+created.ShortCode,
+    )
+    cacheCancel()
+    if err != nil {
+        log.Printf("Cache invalidation after creation failed: %v", err)
+    }
+    }
     response := ShortenResponse{
         Code: created.ShortCode,
         ShortURL: "http://" + r.Host + "/" + created.ShortCode,
@@ -377,9 +393,14 @@ func (a *App) redirectHandler(
             )
             return 
         }
+        if errors.Is(err, cache.ErrNegativeCacheHit) {
+            log.Println("NEGATIVE CACHE HIT:", code)
+            writeError(w,http.StatusNotFound,"url_not_found","Short URL does not exist",)
+            return
+        }
         if errors.Is(err, cache.ErrCacheMiss){
             log.Println("CACHE MISS:", code)
-        }else{
+        }else if err != nil {
             log.Printf("Redis error: %v", err)
         }
     }
@@ -398,7 +419,33 @@ func (a *App) redirectHandler(
         return
     }
     if record == nil {
-        writeError(w,http.StatusNotFound,"url_not_found","Short URL does not exist",)
+
+    // Cache the nonexistent code.
+    if a.cache != nil {
+        cacheCtx, cacheCancel := context.WithTimeout(
+            r.Context(),
+            200*time.Millisecond,
+        )
+
+        cacheErr := a.cache.Set(
+            cacheCtx,
+            cacheKey,
+            cache.NegativeCacheValue,
+            30*time.Second,
+        )
+
+        cacheCancel()
+
+        if cacheErr != nil {
+            log.Printf("Negative cache SET failed: %v", cacheErr)
+            }
+        }
+        writeError(
+            w,
+            http.StatusNotFound,
+            "url_not_found",
+            "Short URL does not exist",
+        )
         return
     }
     originalURL  = record.OriginalURL
