@@ -15,15 +15,19 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
-
+    mathrand "math/rand"
 	"url-shortener/internals/cache"
 	"url-shortener/internals/database"
 	"url-shortener/internals/repository"
+    "url-shortener/internals/metrics"
+    "golang.org/x/sync/singleflight"
 )
 
 type App struct {
     urlRepo *repository.URLRepository
     cache *cache.RedisCache
+    metrics metrics.CacheMetrics
+    urlFlights singleflight.Group
 }
 
 type ShortenRequest struct {
@@ -41,6 +45,10 @@ type UpdateURLRequest struct {
     URL string `json:"url"`
 }
 
+type URLLookupResult struct {
+    OriginalURL string
+    NotFound    bool
+}
 func generateCode()(string, error){
 	bytes := make([]byte,4)
 	_, err := rand.Read(bytes)
@@ -50,6 +58,22 @@ func generateCode()(string, error){
 	return hex.EncodeToString(bytes), nil
 }
 
+func randomTTL(base time.Duration) time.Duration {
+    jitter := time.Duration(mathrand.Int63n(int64(5 * time.Minute)))
+    return base + jitter
+}
+func (a *App) cacheMetricsHandler(
+    w http.ResponseWriter,
+    r *http.Request,
+) {
+    snapshot := a.metrics.Snapshot()
+
+    writeJSON(
+        w,
+        http.StatusOK,
+        snapshot,
+    )
+}
 func (a *App) healthHandler(w http.ResponseWriter,r * http.Request){
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
@@ -369,77 +393,178 @@ func (a *App) deleteHandler(
         },
     )
 }
-
+    
 func (a *App) redirectHandler(
     w http.ResponseWriter,
     r *http.Request,
 ) {
     code := r.PathValue("code")
+    cacheKey := "url:" + code
 
-    cacheKey := "url:" + code 
-    var originalURL string
-
+    // 1. Initial Redis lookup.
     if a.cache != nil {
-        cacheCtx, cacheCancel := context.WithTimeout(
+        cacheCtx, cancel := context.WithTimeout(
             r.Context(),
             200*time.Millisecond,
         )
-        cachedURL, err := a.cache.Get(cacheCtx, cacheKey)
-        cacheCancel()
+
+        value, err := a.cache.Get(cacheCtx, cacheKey)
+        cancel()
+
         if err == nil {
-            log.Println("CACHE HIT:",code)
-            http.Redirect(
-                w,r,cachedURL,http.StatusFound,
-            )
-            return 
-        }
-        if errors.Is(err, cache.ErrNegativeCacheHit) {
-            log.Println("NEGATIVE CACHE HIT:", code)
-            writeError(w,http.StatusNotFound,"url_not_found","Short URL does not exist",)
+            log.Println("CACHE HIT:", code)
+            http.Redirect(w, r, value, http.StatusFound)
+            a.metrics.Hits.Add(1)
             return
         }
-        if errors.Is(err, cache.ErrCacheMiss){
+
+        if errors.Is(err, cache.ErrNegativeCacheHit) {
+            log.Println("NEGATIVE CACHE HIT:", code)
+            a.metrics.NegativeHits.Add(1)
+            writeError(
+                w,
+                http.StatusNotFound,
+                "url_not_found",
+                "Short URL does not exist",
+            )
+            return
+        }
+
+        if errors.Is(err, cache.ErrCacheMiss) {
             log.Println("CACHE MISS:", code)
-        }else if err != nil {
-            log.Printf("Redis error: %v", err)
+            a.metrics.Misses.Add(1)
+        } else {
+            log.Printf("Redis GET failed: %v", err)
+            a.metrics.Errors.Add(1)
         }
     }
-    //Postgres fallback
-    dbCtx, dbCancel := context.WithTimeout(
-        r.Context(),
-        3*time.Second,
+
+    // 2. Coalesce concurrent requests for the same code.
+    result, err, shared := a.urlFlights.Do(
+        code,
+        func() (any, error) {
+
+            // 3. Double-check Redis.
+            if a.cache != nil {
+                cacheCtx, cancel := context.WithTimeout(
+                    r.Context(),
+                    200*time.Millisecond,
+                )
+
+                value, cacheErr := a.cache.Get(
+                    cacheCtx,
+                    cacheKey,
+                )
+                cancel()
+
+                if cacheErr == nil {
+                    return URLLookupResult{
+                        OriginalURL: value,
+                    }, nil
+                }
+
+                if errors.Is(
+                    cacheErr,
+                    cache.ErrNegativeCacheHit,
+                ) {
+                    return URLLookupResult{
+                        NotFound: true,
+                    }, nil
+                }
+            }
+
+            // 4. PostgreSQL fallback.
+            dbCtx, dbCancel := context.WithTimeout(
+                r.Context(),
+                3*time.Second,
+            )
+            defer dbCancel()
+            a.metrics.DBLookups.Add(1)
+            record, dbErr := a.urlRepo.GetByShortCode(
+                dbCtx,
+                code,
+            )
+
+            if dbErr != nil {
+                return nil, dbErr
+            }
+
+            // 5. Negative caching.
+            if record == nil {
+                if a.cache != nil {
+                    cacheCtx, cancel := context.WithTimeout(
+                        r.Context(),
+                        200*time.Millisecond,
+                    )
+
+                    cacheErr := a.cache.Set(
+                        cacheCtx,
+                        cacheKey,
+                        cache.NegativeCacheValue,
+                        30*time.Second,
+                    )
+                    cancel()
+
+                    if cacheErr != nil {
+                        log.Printf(
+                            "Negative cache SET failed: %v",
+                            cacheErr,
+                        )
+                    }
+                }
+
+                return URLLookupResult{
+                    NotFound: true,
+                }, nil
+            }
+
+            // 6. Populate positive cache.
+            if a.cache != nil {
+                cacheCtx, cancel := context.WithTimeout(
+                    r.Context(),
+                    200*time.Millisecond,
+                )
+
+                cacheErr := a.cache.Set(
+                    cacheCtx,
+                    cacheKey,
+                    record.OriginalURL,
+                    randomTTL(time.Hour),
+                )
+                cancel()
+
+                if cacheErr != nil {
+                    log.Printf("Redis SET failed: %v", cacheErr)
+                    a.metrics.SetFailures.Add(1)
+                }
+            }
+
+            return URLLookupResult{
+                OriginalURL: record.OriginalURL,
+            }, nil
+        },
     )
-    defer dbCancel()
-    record, err := a.urlRepo.GetByShortCode(dbCtx, code)
+
+    if shared {
+        log.Println("SINGLEFLIGHT: shared result:", code)
+    }
+
+    // 7. Handle shared result.
     if err != nil {
-        log.Printf("Databse error retrieving URL: %v",  err)
+        log.Printf("Database lookup failed: %v", err)
+
         writeError(
-            w,http.StatusInternalServerError,"database_error","could not rertrieve URL",
+            w,
+            http.StatusInternalServerError,
+            "database_error",
+            "Could not retrieve URL",
         )
         return
     }
-    if record == nil {
 
-    // Cache the nonexistent code.
-    if a.cache != nil {
-        cacheCtx, cacheCancel := context.WithTimeout(
-            r.Context(),
-            200*time.Millisecond,
-        )
+    lookup := result.(URLLookupResult)
 
-        cacheErr := a.cache.Set(
-            cacheCtx,
-            cacheKey,
-            cache.NegativeCacheValue,
-            30*time.Second,
-        )
-
-        cacheCancel()
-
-        if cacheErr != nil {
-            log.Printf("Negative cache SET failed: %v", cacheErr)
-            }
-        }
+    if lookup.NotFound {
         writeError(
             w,
             http.StatusNotFound,
@@ -448,33 +573,11 @@ func (a *App) redirectHandler(
         )
         return
     }
-    originalURL  = record.OriginalURL
-    // 3. Best-effort Redis population.
-    if a.cache != nil {
-        cacheCtx, cacheCancel := context.WithTimeout(
-            r.Context(),
-            200*time.Millisecond,
-        )
-
-        cacheErr := a.cache.Set(
-            cacheCtx,
-            cacheKey,
-            originalURL,
-            time.Hour,
-        )
-
-        cacheCancel()
-
-        if cacheErr != nil {
-            log.Printf("Redis SET failed: %v", cacheErr)
-        }
-    }
-
 
     http.Redirect(
         w,
         r,
-        originalURL,
+        lookup.OriginalURL,
         http.StatusFound,
     )
 }
@@ -529,6 +632,7 @@ func main() {
     mux.HandleFunc("GET /{code}", app.redirectHandler)
     mux.HandleFunc("PUT /api/urls/{code}", app.updateHandler)
     mux.HandleFunc("DELETE /api/urls/{code}", app.deleteHandler)
+    mux.HandleFunc("GET /debug/cache",app.cacheMetricsHandler,)
 
     // 5. Configure HTTP server
     server := &http.Server{
